@@ -303,7 +303,7 @@ def parse_hl7_message(
             find_groups=True,
             force_validation=True,
         )
-    except HL7apyException:
+    except (HL7apyException, ValueError):
         # Do not expose parser internals or message contents in API errors.
         raise MalformedHL7MessageError("HL7 message failed strict structural validation.") from None
 
