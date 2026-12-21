@@ -107,13 +107,6 @@ async def convert_adt_a01(request: Request) -> JSONResponse:
                 "invalid",
             )
 
-        if declared_length < 0:
-            return operation_outcome(
-                400,
-                "Invalid Content-Length header.",
-                "invalid",
-            )
-
         if declared_length > MAX_REQUEST_BYTES:
             return operation_outcome(
                 413,
