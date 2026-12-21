@@ -2,10 +2,6 @@
 
 from fastapi.testclient import TestClient
 
-from app.main import app
-
-client = TestClient(app)
-
 VALID_ADT_A01 = (
     "MSH|^~\\&|SENDING_APP|SENDING_FAC|"
     "RECEIVING_APP|RECEIVING_FAC|202612200955||"
@@ -15,19 +11,24 @@ VALID_ADT_A01 = (
     "PV1|1|I|WARD^101^1\r"
 )
 
+ENDPOINT = "/api/v1/interop/hl7v2/adt-a01"
 
-def test_health_endpoint():
+
+def test_health_endpoint(client: TestClient):
     response = client.get("/health")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
 
-def test_successful_adt_a01_conversion():
+def test_successful_adt_a01_conversion(
+    client: TestClient,
+    auth_headers: dict[str, str],
+):
     response = client.post(
-        "/api/v1/interop/hl7v2/adt-a01",
+        ENDPOINT,
         content=VALID_ADT_A01,
-        headers={"Content-Type": "text/plain"},
+        headers={**auth_headers, "Content-Type": "text/plain"},
     )
 
     assert response.status_code == 200
@@ -52,71 +53,217 @@ def test_successful_adt_a01_conversion():
     assert encounter["status"] == "in-progress"
 
 
-def test_accepts_hl7_mime_type():
+def test_accepts_hl7_mime_type(
+    client: TestClient,
+    auth_headers: dict[str, str],
+):
     response = client.post(
-        "/api/v1/interop/hl7v2/adt-a01",
+        ENDPOINT,
         content=VALID_ADT_A01,
-        headers={"Content-Type": "application/hl7-v2"},
+        headers={**auth_headers, "Content-Type": "application/hl7-v2"},
     )
 
     assert response.status_code == 200
 
 
-def test_rejects_unsupported_content_type():
+def test_rejects_unsupported_content_type(
+    client: TestClient,
+    auth_headers: dict[str, str],
+):
     response = client.post(
-        "/api/v1/interop/hl7v2/adt-a01",
+        ENDPOINT,
         content=VALID_ADT_A01,
-        headers={"Content-Type": "application/json"},
+        headers={**auth_headers, "Content-Type": "application/json"},
     )
 
     assert response.status_code == 415
     assert response.json()["resourceType"] == "OperationOutcome"
 
 
-def test_rejects_empty_message():
+def test_rejects_empty_message(
+    client: TestClient,
+    auth_headers: dict[str, str],
+):
     response = client.post(
-        "/api/v1/interop/hl7v2/adt-a01",
+        ENDPOINT,
         content="",
-        headers={"Content-Type": "text/plain"},
+        headers={**auth_headers, "Content-Type": "text/plain"},
     )
 
     assert response.status_code == 400
     assert response.json()["resourceType"] == "OperationOutcome"
 
 
-def test_rejects_malformed_message():
+def test_rejects_malformed_message(
+    client: TestClient,
+    auth_headers: dict[str, str],
+):
     response = client.post(
-        "/api/v1/interop/hl7v2/adt-a01",
+        ENDPOINT,
         content="NOT_AN_HL7_MESSAGE",
-        headers={"Content-Type": "text/plain"},
+        headers={**auth_headers, "Content-Type": "text/plain"},
     )
 
     assert response.status_code == 400
     assert response.json()["issue"][0]["code"] == "invalid"
 
 
-def test_rejects_oversized_request():
+def test_rejects_oversized_request(
+    client: TestClient,
+    auth_headers: dict[str, str],
+):
     response = client.post(
-        "/api/v1/interop/hl7v2/adt-a01",
+        ENDPOINT,
         content="X" * 1_048_577,
-        headers={"Content-Type": "text/plain"},
+        headers={**auth_headers, "Content-Type": "text/plain"},
     )
 
     assert response.status_code == 413
     assert response.json()["resourceType"] == "OperationOutcome"
 
 
-def test_rejects_unsupported_hl7_version():
+def test_rejects_unsupported_hl7_version(
+    client: TestClient,
+    auth_headers: dict[str, str],
+):
     unsupported_message = VALID_ADT_A01.replace(
         "|2.5.1\r",
         "|2.6\r",
     )
 
     response = client.post(
-        "/api/v1/interop/hl7v2/adt-a01",
+        ENDPOINT,
         content=unsupported_message,
-        headers={"Content-Type": "text/plain"},
+        headers={**auth_headers, "Content-Type": "text/plain"},
     )
 
     assert response.status_code == 422
     assert response.json()["issue"][0]["code"] == "not-supported"
+
+
+def test_rejects_missing_api_key(client: TestClient):
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={"Content-Type": "text/plain"},
+    )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert response.json()["resourceType"] == "OperationOutcome"
+
+
+def test_rejects_invalid_api_key(client: TestClient):
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={
+            "Authorization": "Bearer fhir_live_invalid_key",
+            "Content-Type": "text/plain",
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_rejects_insufficient_scope(
+    client: TestClient,
+    db_session,
+    api_key_factory,
+):
+    key, record, _ = api_key_factory(scopes=["interop:read"])
+
+    assert record.last_used_at is None
+
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "text/plain",
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["resourceType"] == "OperationOutcome"
+
+    db_session.refresh(record)
+    assert record.last_used_at is None
+
+
+def test_rejects_revoked_api_key(
+    client: TestClient,
+    api_key_factory,
+):
+    key, _, _ = api_key_factory(revoked=True)
+
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "text/plain",
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_rejects_expired_api_key(
+    client: TestClient,
+    api_key_factory,
+):
+    key, _, _ = api_key_factory(expired=True)
+
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "text/plain",
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_rejects_inactive_organization(
+    client: TestClient,
+    api_key_factory,
+):
+    key, _, _ = api_key_factory(inactive_organization=True)
+
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "text/plain",
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_updates_last_used_at(
+    client: TestClient,
+    db_session,
+    api_key_factory,
+):
+    key, record, _ = api_key_factory()
+
+    assert record.last_used_at is None
+
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "text/plain",
+        },
+    )
+
+    assert response.status_code == 200
+    assert record.last_used_at is not None
+    db_session.refresh(record)
+    assert record.last_used_at is not None

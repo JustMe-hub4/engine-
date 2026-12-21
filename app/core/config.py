@@ -9,6 +9,7 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     database_url: SecretStr
+    api_key_pepper: SecretStr
 
     model_config = SettingsConfigDict(
         env_file=".env",

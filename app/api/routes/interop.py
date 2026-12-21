@@ -1,10 +1,12 @@
 """HTTP endpoints for HL7v2 to FHIR interoperability."""
 
+from typing import Annotated
 from uuid import uuid4
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
+from app.api.dependencies.auth import require_scope
 from app.interoperability.hl7_mapper import (
     HL7MappingError,
     map_adt_a01_to_fhir,
@@ -18,6 +20,7 @@ from app.interoperability.hl7_parser import (
     UnsupportedHL7VersionError,
     parse_hl7_message,
 )
+from app.persistence.models import APIKey
 
 router = APIRouter(prefix="/api/v1/interop", tags=["Interoperability"])
 
@@ -72,10 +75,15 @@ async def read_limited_body(request: Request) -> bytes:
         413: {"description": "Request body exceeds the size limit"},
         415: {"description": "Unsupported content type"},
         422: {"description": "Unsupported message or mapping failure"},
+        401: {"description": "Missing or invalid API key"},
+        403: {"description": "Insufficient API-key scope"},
         500: {"description": "Internal server error"},
     },
 )
-async def convert_adt_a01(request: Request) -> JSONResponse:
+async def convert_adt_a01(
+    request: Request,
+    api_key: Annotated[APIKey, Depends(require_scope("interop:write"))],
+) -> JSONResponse:
     """Parse an HL7 ADT^A01 message and return a FHIR R4 Bundle."""
 
     content_type = request.headers.get("content-type", "")
