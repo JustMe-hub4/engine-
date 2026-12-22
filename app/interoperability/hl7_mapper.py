@@ -14,6 +14,12 @@ class HL7MappingError(ValueError):
     """Raised when an HL7 message cannot be mapped safely to FHIR."""
 
 
+ADDRESS_USE_MAP = {
+    "H": "home",
+    "O": "work",
+    "C": "temp",
+}
+
 GENDER_MAP = {
     "M": "male",
     "F": "female",
@@ -177,7 +183,7 @@ def _parse_hl7_datetime(value: str, field_name: str) -> str:
     return f"{formatted_date}T{formatted_time}{formatted_timezone}"
 
 
-def _map_identifier(repetition: Any) -> dict[str, Any] | None:
+def _map_identifier(repetition: Any, field_name: str = "PID-3") -> dict[str, Any] | None:
     components = _component_values(repetition)
 
     value = components.get("CX_1", "")
@@ -220,7 +226,7 @@ def _map_identifier(repetition: Any) -> dict[str, Any] | None:
 
             if not valid_arcs:
                 raise HL7MappingError(
-                    "PID-3 assigning authority contains an invalid ISO object identifier."
+                    f"{field_name} assigning authority contains an invalid ISO object identifier."
                 )
 
             identifier["system"] = f"urn:oid:{universal_id}"
@@ -230,11 +236,13 @@ def _map_identifier(repetition: Any) -> dict[str, Any] | None:
                 parsed_uuid = UUID(universal_id)
             except ValueError:
                 raise HL7MappingError(
-                    "PID-3 assigning authority contains an invalid UUID."
+                    f"{field_name} assigning authority contains an invalid UUID."
                 ) from None
 
             if str(parsed_uuid) != universal_id.lower():
-                raise HL7MappingError("PID-3 assigning authority UUID must use canonical format.")
+                raise HL7MappingError(
+                    f"{field_name} assigning authority UUID must use canonical format."
+                )
 
             identifier["system"] = f"urn:uuid:{parsed_uuid}"
 
@@ -242,6 +250,143 @@ def _map_identifier(repetition: Any) -> dict[str, Any] | None:
             identifier["assigner"] = {"display": namespace or universal_id}
 
     return identifier
+
+
+def _map_attending_doctor(repetition: Any) -> dict[str, Any] | None:
+    """Map an HL7 XCN attending doctor to a FHIR Encounter participant."""
+    components = _component_values(repetition)
+    identifier_value = components.get("XCN_1", "")
+    identifier_type = components.get("XCN_13", "")
+
+    family_component = next(
+        (child for child in repetition.children if child.name == "XCN_2"),
+        None,
+    )
+    family_values = _component_values(family_component) if family_component else {}
+    name_parts = [
+        components.get("XCN_6", ""),
+        components.get("XCN_3", ""),
+        components.get("XCN_4", ""),
+        family_values.get("FN_1", ""),
+        family_values.get("FN_2", ""),
+        components.get("XCN_5", ""),
+    ]
+    display_name = " ".join(part for part in name_parts if part)
+
+    authority = next(
+        (child for child in repetition.children if child.name == "XCN_9"),
+        None,
+    )
+    authority_values = _component_values(authority) if authority else {}
+    namespace = authority_values.get("HD_1", "")
+    universal_id = authority_values.get("HD_2", "")
+    universal_id_type = authority_values.get("HD_3", "")
+
+    if not identifier_value and not display_name:
+        return None
+
+    individual: dict[str, Any] = {}
+
+    if identifier_value:
+        identifier: dict[str, Any] = {"value": identifier_value}
+
+        if identifier_type:
+            identifier["type"] = {
+                "coding": [
+                    {
+                        "system": FHIR_IDENTIFIER_TYPE_SYSTEM,
+                        "code": identifier_type,
+                    }
+                ]
+            }
+
+        if namespace:
+            identifier["assigner"] = {"display": namespace}
+
+        if universal_id and universal_id_type == "ISO":
+            arcs = universal_id.split(".")
+            valid_oid = len(arcs) >= 2 and all(re.fullmatch(r"(?:0|[1-9]\d*)", arc) for arc in arcs)
+            if valid_oid:
+                first_arc, second_arc = int(arcs[0]), int(arcs[1])
+                valid_oid = first_arc <= 2 and (first_arc == 2 or second_arc <= 39)
+            if not valid_oid:
+                raise HL7MappingError(
+                    "PV1-7 assigning authority contains an invalid ISO object identifier."
+                )
+            identifier["system"] = f"urn:oid:{universal_id}"
+
+        elif universal_id and universal_id_type == "UUID":
+            try:
+                parsed_uuid = UUID(universal_id)
+            except ValueError:
+                raise HL7MappingError(
+                    "PV1-7 assigning authority contains an invalid UUID."
+                ) from None
+
+            if str(parsed_uuid) != universal_id.lower():
+                raise HL7MappingError("PV1-7 assigning authority UUID must use canonical format.")
+            identifier["system"] = f"urn:uuid:{parsed_uuid}"
+
+        individual["identifier"] = identifier
+
+    if display_name:
+        individual["display"] = display_name
+
+    return {
+        "type": [
+            {
+                "coding": [
+                    {
+                        "system": "http://terminology.hl7.org/CodeSystem/v3-ParticipationType",
+                        "code": "ATND",
+                        "display": "Attender",
+                    }
+                ]
+            }
+        ],
+        "individual": individual,
+    }
+
+
+def _map_address(repetition: Any) -> dict[str, Any] | None:
+    """Map an HL7 XAD address repetition to a FHIR R4 Address."""
+    components = _component_values(repetition)
+    address: dict[str, Any] = {}
+
+    street = next(
+        (child for child in repetition.children if child.name == "XAD_1"),
+        None,
+    )
+
+    lines: list[str] = []
+
+    if street is not None:
+        street_components = _component_values(street)
+        lines.extend(street_components.get(f"SAD_{number}", "") for number in (1, 2, 3))
+
+    lines.append(components.get("XAD_2", ""))
+
+    lines = [line for line in lines if line]
+    if lines:
+        address["line"] = lines
+
+    field_mapping = {
+        "XAD_3": "city",
+        "XAD_4": "state",
+        "XAD_5": "postalCode",
+        "XAD_6": "country",
+    }
+
+    for hl7_component, fhir_field in field_mapping.items():
+        value = components.get(hl7_component, "")
+        if value:
+            address[fhir_field] = value
+
+    address_use = ADDRESS_USE_MAP.get(components.get("XAD_7", "").upper())
+    if address_use:
+        address["use"] = address_use
+
+    return address or None
 
 
 def _map_patient(parsed: Any) -> dict[str, Any]:
@@ -283,11 +428,20 @@ def _map_patient(parsed: Any) -> dict[str, Any]:
     if not names:
         raise HL7MappingError("PID-5 contains no usable patient name.")
 
+    addresses = [
+        mapped
+        for repetition in _repetitions(_field(pid, "PID", 11))
+        if (mapped := _map_address(repetition)) is not None
+    ]
+
     patient: dict[str, Any] = {
         "resourceType": "Patient",
         "identifier": identifiers,
         "name": names,
     }
+
+    if addresses:
+        patient["address"] = addresses
 
     birth_date_field = _field(pid, "PID", 7)
     birth_date = str(getattr(birth_date_field, "value", "") or "").strip()
@@ -337,6 +491,26 @@ def _map_encounter(parsed: Any, patient: dict[str, Any]) -> dict[str, Any]:
         },
     }
 
+    visit_identifier_field = _field(pv1, "PV1", 19)
+    visit_identifier = (
+        _map_identifier(visit_identifier_field, "PV1-19")
+        if visit_identifier_field is not None
+        else None
+    )
+
+    if visit_identifier is not None:
+        encounter["identifier"] = [visit_identifier]
+
+    attending_doctor_field = _field(pv1, "PV1", 7)
+    attending_doctors = [
+        participant
+        for repetition in _repetitions(attending_doctor_field)
+        if (participant := _map_attending_doctor(repetition)) is not None
+    ]
+
+    if attending_doctors:
+        encounter["participant"] = attending_doctors
+
     location_field = _field(pv1, "PV1", 3)
     location_repetitions = _repetitions(location_field)
 
@@ -356,12 +530,19 @@ def _map_encounter(parsed: Any, patient: dict[str, Any]) -> dict[str, Any]:
 
     admission_field = _field(pv1, "PV1", 44)
     admission_datetime = str(getattr(admission_field, "value", "") or "").strip()
+    admission_field_name = "PV1-44"
+
+    if not admission_datetime:
+        evn = parsed.evn
+        admission_field = _field(evn, "EVN", 2)
+        admission_datetime = str(getattr(admission_field, "value", "") or "").strip()
+        admission_field_name = "EVN-2"
 
     if admission_datetime:
         encounter["period"] = {
             "start": _parse_hl7_datetime(
                 admission_datetime,
-                "PV1-44",
+                admission_field_name,
             )
         }
 

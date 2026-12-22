@@ -15,7 +15,7 @@ VALID_ADT_A01 = (
     "MSH|^~\\&|SENDING_APP|SENDING_FAC|"
     "RECEIVING_APP|RECEIVING_FAC|202612200955||"
     "ADT^A01^ADT_A01|MSG00001|P|2.5.1\r"
-    "EVN|A01|202612200955\r"
+    "EVN|A01|20261220\r"
     "PID|1||12345^^^HOSP^MR||DOE^JANE||19900101|F\r"
     "PV1|1|I|WARD^101^1\r"
 )
@@ -72,7 +72,7 @@ def test_maps_valid_adt_a01_to_patient_and_encounter():
     assert encounter["class"]["code"] == "IMP"
     assert encounter["subject"]["identifier"]["value"] == "12345"
     assert encounter["location"][0]["location"]["display"] == "WARD, 101, 1"
-    assert "period" not in encounter
+    assert encounter["period"]["start"] == "2026-12-20"
 
 
 @pytest.mark.parametrize(
@@ -338,7 +338,236 @@ def test_rejects_timezone_offset_beyond_fourteen_hours():
         _map(message)
 
 
-def test_does_not_invent_admission_datetime():
+def test_maps_evn_2_as_fallback_when_pv1_44_is_absent():
+    message = VALID_ADT_A01.replace(
+        "EVN|A01|20261220",
+        "EVN|A01|20261220101500+0300",
+    )
+
+    _, encounter = _map(message)
+
+    assert encounter["period"]["start"] == "2026-12-20T10:15:00+03:00"
+
+
+def test_pv1_44_takes_precedence_over_evn_2():
+    message = VALID_ADT_A01.replace(
+        "EVN|A01|202612200955",
+        "EVN|A01|20261219",
+    )
+    message = _set_pv1_field(message, 44, "20261220101500+0300")
+
+    _, encounter = _map(message)
+
+    assert encounter["period"]["start"] == "2026-12-20T10:15:00+03:00"
+
+
+def test_rejects_unzoned_evn_2_timestamp_as_fallback():
+    message = VALID_ADT_A01.replace(
+        "EVN|A01|20261220",
+        "EVN|A01|202612200955",
+    )
+
+    with pytest.raises(HL7MappingError, match="EVN-2.*timezone"):
+        _map(message)
+
+
+def test_maps_patient_address_with_nested_street_components():
+    message = VALID_ADT_A01.replace(
+        "|F\r",
+        "|F|||123 MAIN ST&Main Street&123^APT 4^NAIROBI^NAIROBI^00100^KEN^H\r",
+    )
+
+    patient, _ = _map(message)
+
+    assert patient["address"] == [
+        {
+            "use": "home",
+            "line": ["123 MAIN ST", "Main Street", "123", "APT 4"],
+            "city": "NAIROBI",
+            "state": "NAIROBI",
+            "postalCode": "00100",
+            "country": "KEN",
+        }
+    ]
+
+
+def test_preserves_repeating_patient_addresses():
+    message = VALID_ADT_A01.replace(
+        "|F\r",
+        "|F|||123 MAIN ST^^NAIROBI^^00100^KEN^H~456 OAK ST^^MOMBASA^^80100^KEN^O\r",
+    )
+
+    patient, _ = _map(message)
+
+    assert patient["address"] == [
+        {
+            "use": "home",
+            "line": ["123 MAIN ST"],
+            "city": "NAIROBI",
+            "postalCode": "00100",
+            "country": "KEN",
+        },
+        {
+            "use": "work",
+            "line": ["456 OAK ST"],
+            "city": "MOMBASA",
+            "postalCode": "80100",
+            "country": "KEN",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("hl7_use", "expected_use"),
+    [
+        ("H", "home"),
+        ("O", "work"),
+        ("C", "temp"),
+    ],
+)
+def test_maps_supported_patient_address_use(hl7_use, expected_use):
+    message = VALID_ADT_A01.replace(
+        "|F\r",
+        f"|F|||123 MAIN ST^^^^^KEN^{hl7_use}\r",
+    )
+
+    patient, _ = _map(message)
+
+    assert patient["address"][0]["use"] == expected_use
+
+
+@pytest.mark.parametrize("hl7_use", ["P", "BA"])
+def test_omits_empty_patient_address_components_and_unknown_use(hl7_use):
+    message = VALID_ADT_A01.replace(
+        "|F\r",
+        f"|F|||123 MAIN ST^^^^^KEN^{hl7_use}\r",
+    )
+
+    patient, _ = _map(message)
+
+    assert patient["address"] == [
+        {
+            "line": ["123 MAIN ST"],
+            "country": "KEN",
+        }
+    ]
+
+
+def test_maps_pv1_19_visit_identifier():
+    message = _set_pv1_field(
+        VALID_ADT_A01,
+        19,
+        "VISIT-001^^^HOSP^VN",
+    )
+
+    _, encounter = _map(message)
+
+    assert encounter["identifier"] == [
+        {
+            "value": "VISIT-001",
+            "type": {
+                "coding": [
+                    {
+                        "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                        "code": "VN",
+                    }
+                ]
+            },
+            "assigner": {"display": "HOSP"},
+        }
+    ]
+
+
+def test_omits_encounter_identifier_when_pv1_19_is_empty():
     _, encounter = _map(VALID_ADT_A01)
 
-    assert "period" not in encounter
+    assert "identifier" not in encounter
+
+
+def test_reports_pv1_19_invalid_assigning_authority():
+    message = _set_pv1_field(
+        VALID_ADT_A01,
+        19,
+        "VISIT-001^^^HOSP&3.2&ISO^VN",
+    )
+
+    with pytest.raises(HL7MappingError, match="PV1-19"):
+        _map(message)
+
+
+def test_maps_pv1_7_attending_doctor():
+    message = _set_pv1_field(
+        VALID_ADT_A01,
+        7,
+        "12345^DOE^JANE^^^^^^HOSP^^^^DN",
+    )
+
+    _, encounter = _map(message)
+
+    participant = encounter["participant"][0]
+    assert participant["type"][0]["coding"][0]["code"] == "ATND"
+    assert participant["individual"] == {
+        "identifier": {
+            "value": "12345",
+            "type": {
+                "coding": [
+                    {
+                        "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                        "code": "DN",
+                    }
+                ]
+            },
+            "assigner": {"display": "HOSP"},
+        },
+        "display": "JANE DOE",
+    }
+
+
+def test_preserves_repeating_pv1_7_attending_doctors():
+    message = _set_pv1_field(
+        VALID_ADT_A01,
+        7,
+        "12345^DOE^JANE^^^^^^HOSP^^^^DN~67890^SMITH^JOHN^^^^^^CLINIC^^^^NPI",
+    )
+
+    _, encounter = _map(message)
+
+    participants = encounter["participant"]
+    assert len(participants) == 2
+    assert participants[0]["individual"]["display"] == "JANE DOE"
+    assert participants[1]["individual"]["display"] == "JOHN SMITH"
+    assert participants[1]["individual"]["identifier"]["value"] == "67890"
+    assert participants[1]["individual"]["identifier"]["type"]["coding"][0]["code"] == "NPI"
+
+
+def test_omits_encounter_participant_when_pv1_7_is_empty():
+    _, encounter = _map(VALID_ADT_A01)
+
+    assert "participant" not in encounter
+
+
+def test_maps_all_pv1_7_attending_doctor_name_components_and_oid():
+    message = _set_pv1_field(
+        VALID_ADT_A01,
+        7,
+        "12345^DOE&SMITH^JANE^ANN^JR^DR^^^HOSP&1.2.3&ISO^^^^NPI",
+    )
+    _, encounter = _map(message)
+    identifier = encounter["participant"][0]["individual"]["identifier"]
+
+    assert encounter["participant"][0]["individual"]["display"] == ("DR JANE ANN DOE SMITH JR")
+    assert identifier["value"] == "12345"
+    assert identifier["system"] == "urn:oid:1.2.3"
+    assert identifier["assigner"] == {"display": "HOSP"}
+    assert identifier["type"]["coding"][0]["code"] == "NPI"
+
+
+def test_rejects_invalid_pv1_7_iso_assigning_authority_oid():
+    message = _set_pv1_field(
+        VALID_ADT_A01,
+        7,
+        "12345^DOE&SMITH^JANE^ANN^JR^DR^^^HOSP&1.2..3&ISO^^^^NPI",
+    )
+
+    with pytest.raises(HL7MappingError, match="PV1-7"):
+        _map(message)
