@@ -5,10 +5,10 @@ from collections.abc import Generator
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import settings
+from app.core.config import normalize_database_url, settings
 
 engine = create_engine(
-    settings.database_url.get_secret_value(),
+    normalize_database_url(settings.database_url.get_secret_value()),
     pool_pre_ping=True,
     pool_size=5,
     max_overflow=10,

@@ -5,7 +5,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from app.core.config import settings
+from app.core.config import normalize_database_url, settings
 from app.persistence.models import Base
 
 # Import models here as they are added so Alembic can discover their metadata.
@@ -17,7 +17,7 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-database_url = settings.database_url.get_secret_value()
+database_url = normalize_database_url(settings.database_url.get_secret_value())
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 

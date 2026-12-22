@@ -1,10 +1,16 @@
 """FHIR Interop Engine FastAPI application."""
 
-from fastapi import FastAPI, Request
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.api.dependencies.auth import APIAuthError
 from app.api.routes.interop import router as interop_router
+from app.core.database import get_db
 
 app = FastAPI(
     title="FHIR Interop Engine",
@@ -51,4 +57,22 @@ async def health() -> JSONResponse:
     return JSONResponse(
         status_code=200,
         content={"status": "ok"},
+    )
+
+
+@app.get("/ready", tags=["Operations"])
+def readiness(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
+    """Check whether the application can reach its database."""
+
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unavailable"},
+        )
+
+    return JSONResponse(
+        status_code=200,
+        content={"status": "ready"},
     )

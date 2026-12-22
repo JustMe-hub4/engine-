@@ -72,6 +72,25 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
 
 
 @pytest.fixture
+def independent_db_access():
+    """Provide independent database sessions for concurrent HTTP requests."""
+
+    def override_get_db():
+        database = TestingSessionLocal()
+        try:
+            yield database
+        finally:
+            database.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    try:
+        yield TestingSessionLocal
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.fixture
 def api_key_factory(db_session: Session):
     """Create temporary organizations and API keys for authentication tests."""
 
@@ -81,11 +100,13 @@ def api_key_factory(db_session: Session):
         revoked: bool = False,
         expired: bool = False,
         inactive_organization: bool = False,
+        credits_remaining: int = 10,
     ) -> tuple[str, object, Organization]:
 
         organization = Organization(
             name="Integration Test Organization",
             is_active=not inactive_organization,
+            credits_remaining=credits_remaining,
         )
         db_session.add(organization)
         db_session.flush()
