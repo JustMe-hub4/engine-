@@ -1,8 +1,9 @@
 """HTTP endpoints for HL7v2 to FHIR interoperability."""
 
 import hashlib
+import logging
 from typing import Annotated
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -19,8 +20,11 @@ from app.interoperability.hl7_mapper import (
 from app.interoperability.hl7_parser import (
     EmptyMessageError,
     HL7ParseError,
+    InvalidSegmentOrderError,
     MalformedHL7MessageError,
     MessageTooLargeError,
+    MissingRequiredFieldError,
+    MissingRequiredSegmentError,
     UnsupportedHL7MessageTypeError,
     UnsupportedHL7VersionError,
     parse_hl7_message,
@@ -28,6 +32,7 @@ from app.interoperability.hl7_parser import (
 from app.persistence.models import APIKey, IdempotencyRecord, Organization
 
 router = APIRouter(prefix="/api/v1/interop", tags=["Interoperability"])
+logger = logging.getLogger(__name__)
 
 MAX_REQUEST_BYTES = 1_048_576
 SUPPORTED_CONTENT_TYPES = {"text/plain", "application/hl7-v2"}
@@ -142,16 +147,25 @@ async def convert_adt_a01(
 
         request_hash = hashlib.sha256(body).hexdigest()
 
+        patient_full_url = uuid5(
+            NAMESPACE_URL,
+            f"fhir-interop:{api_key.organization_id}:{idempotency_key}:Patient",
+        )
+        encounter_full_url = uuid5(
+            NAMESPACE_URL,
+            f"fhir-interop:{api_key.organization_id}:{idempotency_key}:Encounter",
+        )
+
         bundle = {
             "resourceType": "Bundle",
             "type": "collection",
             "entry": [
                 {
-                    "fullUrl": f"urn:uuid:{uuid4()}",
+                    "fullUrl": f"urn:uuid:{patient_full_url}",
                     "resource": patient,
                 },
                 {
-                    "fullUrl": f"urn:uuid:{uuid4()}",
+                    "fullUrl": f"urn:uuid:{encounter_full_url}",
                     "resource": encounter,
                 },
             ],
@@ -163,7 +177,6 @@ async def convert_adt_a01(
                 organization_id=api_key.organization_id,
                 idempotency_key=idempotency_key,
                 request_hash=request_hash,
-                response_body=bundle,
                 response_status=200,
             )
             .on_conflict_do_nothing(
@@ -199,7 +212,7 @@ async def convert_adt_a01(
 
             return JSONResponse(
                 status_code=existing.response_status,
-                content=existing.response_body,
+                content=bundle,
                 media_type="application/fhir+json",
             )
 
@@ -261,15 +274,59 @@ async def convert_adt_a01(
             "not-supported",
         )
 
-    except (HL7ParseError, HL7MappingError) as exc:
+    except MissingRequiredFieldError:
         db.rollback()
-        return operation_outcome(422, str(exc), "processing")
+        return operation_outcome(
+            422,
+            "A required HL7 field is missing or empty.",
+            "required",
+        )
 
-    except Exception:
+    except MissingRequiredSegmentError:
+        db.rollback()
+        return operation_outcome(
+            422,
+            "A required HL7 segment is missing.",
+            "required",
+        )
+
+    except InvalidSegmentOrderError:
+        db.rollback()
+        return operation_outcome(
+            422,
+            "The required HL7 segments are not in the supported order.",
+            "structure",
+        )
+
+    except HL7MappingError:
+        db.rollback()
+        return operation_outcome(
+            422,
+            "One or more HL7 values cannot be represented in the supported FHIR profile.",
+            "value",
+        )
+
+    except HL7ParseError:
+        db.rollback()
+        return operation_outcome(
+            422,
+            "The HL7 message does not conform to the supported message profile.",
+            "invalid",
+        )
+
+    except Exception as exc:
+        request_id = uuid4().hex
+        logger.error(
+            "Unexpected HL7 conversion failure: request_id=%s exception_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
         db.rollback()
         # Never expose internal exceptions or clinical message contents.
-        return operation_outcome(
+        response = operation_outcome(
             500,
             "An internal error occurred while processing the HL7 message.",
             "exception",
         )
+        response.headers["X-Request-ID"] = request_id
+        return response

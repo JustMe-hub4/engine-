@@ -4,14 +4,13 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Uuid, func
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.persistence.models.base import Base
 
 
 class IdempotencyRecord(Base):
-    """Stores successful responses to make paid requests retry-safe."""
+    """Stores request fingerprints to make paid requests retry-safe."""
 
     __tablename__ = "idempotency_records"
 
@@ -36,7 +35,6 @@ class IdempotencyRecord(Base):
     )
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    response_body: Mapped[dict] = mapped_column(JSONB, nullable=False)
     response_status: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

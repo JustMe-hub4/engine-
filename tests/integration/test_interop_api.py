@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -498,7 +499,19 @@ def test_idempotent_retry_returns_original_response_without_extra_charge(
     assert first.status_code == 200
     assert retry.status_code == 200
     assert retry.json() == first.json()
+    assert [entry["fullUrl"] for entry in retry.json()["entry"]] == [
+        entry["fullUrl"] for entry in first.json()["entry"]
+    ]
     assert organization.credits_remaining == 2
+
+    record = db_session.scalar(
+        select(IdempotencyRecord).where(
+            IdempotencyRecord.organization_id == organization.id,
+            IdempotencyRecord.idempotency_key == "retry-same-request",
+        )
+    )
+    assert record is not None
+    assert not hasattr(record, "response_body")
 
 
 def test_reusing_idempotency_key_with_different_body_returns_conflict(
@@ -571,6 +584,9 @@ def test_concurrent_idempotent_requests_charge_once(independent_db_access):
 
         assert [response.status_code for response in responses] == [200, 200]
         assert responses[0].json() == responses[1].json()
+        assert [entry["fullUrl"] for entry in responses[0].json()["entry"]] == [
+            entry["fullUrl"] for entry in responses[1].json()["entry"]
+        ]
 
         verification_db = session_factory()
         try:
@@ -598,6 +614,59 @@ def test_concurrent_idempotent_requests_charge_once(independent_db_access):
             cleanup_db.close()
 
 
+@pytest.mark.parametrize(
+    ("failure_stage", "exception_name", "expected_status", "expected_code"),
+    [
+        ("parser", "MissingRequiredFieldError", 422, "required"),
+        ("parser", "MissingRequiredSegmentError", 422, "required"),
+        ("parser", "InvalidSegmentOrderError", 422, "structure"),
+        ("parser", "MalformedHL7MessageError", 400, "invalid"),
+        ("mapper", "HL7MappingError", 422, "value"),
+    ],
+)
+def test_validation_errors_return_specific_safe_operation_outcomes(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    monkeypatch,
+    failure_stage: str,
+    exception_name: str,
+    expected_status: int,
+    expected_code: str,
+):
+    import app.api.routes.interop as interop_route
+    import app.interoperability.hl7_mapper as hl7_mapper
+    import app.interoperability.hl7_parser as hl7_parser
+
+    sentinel = "SENSITIVE-HL7-ERROR-DETAIL"
+    exception_type = (
+        getattr(hl7_parser, exception_name)
+        if failure_stage == "parser"
+        else getattr(hl7_mapper, exception_name)
+    )
+
+    def fail(*args, **kwargs):
+        raise exception_type(sentinel)
+
+    target = "parse_hl7_message" if failure_stage == "parser" else "map_adt_a01_to_fhir"
+    monkeypatch.setattr(interop_route, target, fail)
+
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={
+            **auth_headers,
+            "Content-Type": "text/plain",
+            "Idempotency-Key": f"outcome-{failure_stage}-{exception_name}",
+        },
+    )
+
+    assert response.status_code == expected_status
+    assert response.json()["resourceType"] == "OperationOutcome"
+    assert response.json()["issue"][0]["code"] == expected_code
+    assert response.json()["issue"][0]["diagnostics"]
+    assert sentinel not in response.text
+
+
 def test_readiness_endpoint(client: TestClient):
     response = client.get("/ready")
 
@@ -607,6 +676,7 @@ def test_readiness_endpoint(client: TestClient):
 
 def test_readiness_returns_503_when_database_unavailable(
     client: TestClient,
+    caplog,
 ):
     original_override = app.dependency_overrides[get_db]
 
@@ -626,3 +696,39 @@ def test_readiness_returns_503_when_database_unavailable(
 
     assert response.status_code == 503
     assert response.json() == {"status": "unavailable"}
+    assert response.headers["X-Request-ID"]
+    assert "SQLAlchemyError" in caplog.text
+    assert "simulated database outage" not in caplog.text
+
+
+def test_unexpected_conversion_error_is_logged_without_exception_message(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    caplog,
+    monkeypatch,
+):
+    import app.api.routes.interop as interop_route
+
+    sentinel = "PHI-SENTINEL-JANE-DOE"
+
+    def fail_mapping(parsed_message):
+        raise RuntimeError(sentinel)
+
+    monkeypatch.setattr(interop_route, "map_adt_a01_to_fhir", fail_mapping)
+
+    response = client.post(
+        ENDPOINT,
+        content=VALID_ADT_A01,
+        headers={
+            **auth_headers,
+            "Content-Type": "text/plain",
+            "Idempotency-Key": "unexpected-error-test",
+        },
+    )
+
+    assert response.status_code == 500
+    assert response.headers["X-Request-ID"]
+    assert response.json()["resourceType"] == "OperationOutcome"
+    assert sentinel not in response.text
+    assert sentinel not in caplog.text
+    assert "RuntimeError" in caplog.text

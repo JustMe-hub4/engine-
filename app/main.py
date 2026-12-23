@@ -1,6 +1,8 @@
 """FHIR Interop Engine FastAPI application."""
 
+import logging
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -11,6 +13,8 @@ from sqlalchemy.orm import Session
 from app.api.dependencies.auth import APIAuthError
 from app.api.routes.interop import router as interop_router
 from app.core.database import get_db
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="FHIR Interop Engine",
@@ -66,11 +70,19 @@ def readiness(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
 
     try:
         db.execute(text("SELECT 1"))
-    except SQLAlchemyError:
-        return JSONResponse(
+    except SQLAlchemyError as exc:
+        request_id = uuid4().hex
+        logger.error(
+            "Database readiness check failed: request_id=%s exception_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        response = JSONResponse(
             status_code=503,
             content={"status": "unavailable"},
         )
+        response.headers["X-Request-ID"] = request_id
+        return response
 
     return JSONResponse(
         status_code=200,
