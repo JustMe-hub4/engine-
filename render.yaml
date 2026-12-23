@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: 0.5c-512mb
     region: frankfurt
-    buildCommand: pip install .
+    buildCommand: pip install -r requirements.lock && pip install --no-deps --no-build-isolation .
     preDeployCommand: alembic upgrade head
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /ready
